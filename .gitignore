@@ -1,8 +1,15 @@
-# Claude Code local settings
+# Local agent settings and EGM working notes
 .claude/
-**/.claude/
+.opencode/
+/egm_lite_checklist.md
+/egm_lite_alternatives.md
 
 # Local API keys / secrets (kept in $HOME, never commit if copied here)
+.env
+.env.*
+!.env.example
+.netrc
+.abusech*
 .whoisxmlkey.txt
 .vtkey.txt
 .abuseipdbkey.txt
@@ -11,6 +18,16 @@
 
 # NuSecurity local cache (ThreatFox export, etc.)
 .nusecurity/
+threatfox_full.json
+urlhaus_full.csv
+
+# Nushell local configuration, updater backups and history
+/config.nu
+env.nu
+config.nu*.backup
+config.nu*.bak
+history.txt
+history.sqlite3*
 
 # OS / editor cruft
 .DS_Store

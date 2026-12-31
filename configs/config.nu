@@ -60,12 +60,14 @@ $env.PROMPT_COMMAND = {
 }
 $env.PROMPT_INDICATOR = $"(ansi blue_bold)>> "
 
-# Get information about the target IP address using bgpview
+# Get the routed prefix and announcing ASNs from RIPEstat.
 def chkbgp [ipaddr: string] {
-    let data = (http get $"https://api.bgpview.io/ip/($ipaddr)")
-    if $data.status == "ok" {
-        $data.data
+    let params = ({resource: ($ipaddr | str trim)} | url build-query)
+    let response = (http get --max-time 12sec $"https://stat.ripe.net/data/network-info/data.json?($params)")
+    if $response.status? != "ok" {
+        error make {msg: "RIPEstat could not return routing information for this IP."}
     }
+    $response.data
 }
 
 # Resolve an available Python interpreter (prefers python3)
@@ -95,10 +97,20 @@ def ipinfo [target: string] {
     $data
 }
 
+# Check each octet before treating user input as a routable IPv4 indicator.
+def is-ipv4 [value: string] {
+    ($value =~ '^(?:[0-9]{1,3}\.){3}[0-9]{1,3}$') and (
+        $value | split row '.' | all {|part|
+            ($part == '0' or not ($part | str starts-with '0')) and ($part | into int) <= 255
+        }
+    )
+}
+
 # Best-effort classification of an IOC string
 def ioc-type [value: string] {
     let v = ($value | str trim)
-    if (($v | parse --regex '^(?:\d{1,3}\.){3}\d{1,3}$' | length) > 0) {
+    if $v =~ '^(?:[0-9]+\.){3}[0-9]+$' {
+        if not (is-ipv4 $v) { error make {msg: "Invalid IPv4 address."} }
         "ip"
     } else if (
         (($v | parse --regex '^[a-fA-F0-9]{32}$' | length) > 0)
@@ -106,7 +118,7 @@ def ioc-type [value: string] {
         or (($v | parse --regex '^[a-fA-F0-9]{64}$' | length) > 0)
     ) {
         "hash"
-    } else if ($v | str lowercase | str starts-with "http") {
+    } else if $v =~ '(?i)^https?://' {
         "url"
     } else {
         "domain"
@@ -117,12 +129,15 @@ def ioc-type [value: string] {
 def ioc-host [value: string] {
     mut h = ($value | str trim | str lowercase)
     $h = ($h | str replace --regex '^[a-z0-9+.-]+://' '')   # strip scheme
-    $h = ($h | split row '/' | first)                        # strip path
-    $h = ($h | split row '?' | first)                        # strip query
+    $h = ($h | str replace --regex '[/#?].*$' '')            # strip path, query and fragment
     $h = ($h | split row '@' | last)                         # strip userinfo
-    $h = ($h | str replace --regex ':[0-9]+$' '')            # strip :port
-    $h = ($h | str trim --char '[' | str trim --char ']')    # strip ipv6 brackets
-    $h
+    if ($h | str starts-with '[') {
+        $h | str replace --regex '^\[([^\]]+)\](?::[0-9]+)?$' '$1'
+    } else if ($h | split row ':' | length) > 2 {
+        $h  # Unbracketed IPv6 has no unambiguous port.
+    } else {
+        $h | str replace --regex ':[0-9]+$' ''
+    }
 }
 
 # Batch-geolocate IPs via ip-api.com (no key). Returns a table {ip, cc, country, isp}.
@@ -158,19 +173,18 @@ def geo-filter [
     cc: string               # ISO country code, e.g. TR
     host_field: closure      # extracts the host/ip/url string from a row
     --geo-cap: int = 500     # max unique IPs to geolocate
+    --offline                # Match ccTLDs only, without contacting ip-api
 ] {
     let target = ($cc | str trim | str uppercase)
     if $target == "" { return $rows }
     let cc_lower = ($target | str lowercase)
 
-    let is_ipv4 = { |v: string| (($v | parse --regex '^(?:\d{1,3}\.){3}\d{1,3}$' | length) > 0) }
-
     let tagged = ($rows | each { |r|
         let host = (ioc-host (do $host_field $r | into string))
-        { row: $r, host: $host, is_ip: (do $is_ipv4 $host) }
+        { row: $r, host: $host, is_ip: (is-ipv4 $host) }
     })
 
-    let ip_hosts = ($tagged | where is_ip | get host | uniq | first $geo_cap)
+    let ip_hosts = if $offline { [] } else { $tagged | where is_ip | get host | uniq | first $geo_cap }
     let geo = (if (($ip_hosts | length) > 0) { geo-batch $ip_hosts } else { [] })
 
     let is_record = { |r| (($r | describe) | str starts-with "record") }
@@ -217,7 +231,7 @@ def cymru-mhr [hash: string] {
     }
 }
 
-# Find an exact IOC in the cached ThreatFox full export (no key). Returns record or null.
+# Find an exact IOC in the cached ThreatFox full export. Returns record or null.
 def threatfox-find [value: string, kind: string] {
     let path = (threatfox-cache)
     let v = ($value | str trim | str lowercase)
@@ -247,6 +261,16 @@ def threatfox-find [value: string, kind: string] {
     }
 }
 
+# Missing access or a failed download must not look like a negative lookup.
+def threatfox-lookup [value: string, kind: string] {
+    try {
+        let hit = (threatfox-find $value $kind)
+        {status: (if $hit == null { "no_match" } else { "matched" }), hit: $hit}
+    } catch {
+        {status: "unavailable", hit: null}
+    }
+}
+
 # True for popular legit hosts that commonly appear in IOCs as abused infra
 def benign-host [host: string] {
     let known = [
@@ -266,7 +290,7 @@ def benign-host [host: string] {
     ($known | any { |b| $h == $b or ($h | str ends-with $".($b)") })
 }
 
-# Aggregate key-free IOC reputation from multiple sources.
+# Aggregate IOC reputation. ThreatFox is optional.
 #   hash   -> ThreatFox export + Team Cymru MHR (AV %) + CIRCL hashlookup
 #   ip     -> ThreatFox export + ISC SANS DShield + ip-api (geo/hosting/proxy)
 #   domain -> ThreatFox export + urlscan.io
@@ -275,29 +299,35 @@ def vt [ioc: string, --type: string] {
     let value = ($ioc | str trim)
     if $value == "" { error make { msg: "ioc cannot be empty." } }
     let kind = if $type != null { ($type | str lowercase) } else { (ioc-type $value) }
+    if $kind == "ip" and not (is-ipv4 $value) { error make {msg: "Invalid IPv4 address."} }
 
     if ($kind in ["hash" "file"]) {
+        if $value !~ '^[a-fA-F0-9]+$' { error make {msg: "Invalid hexadecimal hash."} }
         let len = ($value | str length)
         let algo = if $len == 32 { "md5" } else if $len == 40 { "sha1" } else if $len == 64 { "sha256" } else {
             error make { msg: "hash must be md5(32), sha1(40) or sha256(64) hex chars." }
         }
-        let tf = (threatfox-find $value "hash")
+        let lookup = (threatfox-lookup $value "hash")
+        let tf = $lookup.hit
         let cymru = (cymru-mhr $value)
-        let circl = (try { http get $"https://hashlookup.circl.lu/lookup/($algo)/($value)" } catch { null })
+        let circl = (try { http get --max-time 12sec $"https://hashlookup.circl.lu/lookup/($algo)/($value)" } catch { null })
         let circl_known = ($circl != null and (($circl.message? | default "") !~ "(?i)not found"))
 
         let verdict = if ($tf != null or $cymru.known) {
             "MALICIOUS"
+        } else if $lookup.status == "unavailable" {
+            "unknown (partial coverage)"
         } else if $circl_known {
-            "known / likely benign"
+            "known to CIRCL"
         } else {
-            "unknown (no source has it)"
+            "unknown"
         }
 
         {
             ioc: $value
             type: $algo
             verdict: $verdict
+            threatfox_status: $lookup.status
             threatfox: (if $tf != null { $tf.malware } else { "-" })
             threat_type: (if $tf != null { $tf.threat_type } else { "-" })
             cymru_av: (if $cymru.known { $"($cymru.detection_pct)% \(seen ($cymru.last_seen)\)" } else { "-" })
@@ -305,7 +335,8 @@ def vt [ioc: string, --type: string] {
             first_seen: (if $tf != null { $tf.first_seen } else { "-" })
         }
     } else if $kind == "ip" {
-        let tf = (threatfox-find $value "ip")
+        let lookup = (threatfox-lookup $value "ip")
+        let tf = $lookup.hit
         let ds = (abuse $value)
         let geo = (try { ipinfo $value } catch { null })
         let reports = (try { $ds.reports | into int } catch { 0 })
@@ -314,6 +345,8 @@ def vt [ioc: string, --type: string] {
             "MALICIOUS"
         } else if ($reports > 0) {
             "suspicious (DShield reports)"
+        } else if $lookup.status == "unavailable" {
+            "unknown (partial coverage)"
         } else {
             "no known reports"
         }
@@ -322,6 +355,7 @@ def vt [ioc: string, --type: string] {
             ioc: $value
             type: "ip"
             verdict: $verdict
+            threatfox_status: $lookup.status
             threatfox: (if $tf != null { $tf.malware } else { "-" })
             threat_type: (if $tf != null { $tf.threat_type } else { "-" })
             dshield_reports: $reports
@@ -333,10 +367,12 @@ def vt [ioc: string, --type: string] {
             first_seen: (if $tf != null { $tf.first_seen } else { "-" })
         }
     } else if ($kind in ["domain" "url"]) {
-        let tf = (threatfox-find $value $kind)
+        let lookup = (threatfox-lookup $value $kind)
+        let tf = $lookup.hit
         let query = if $kind == "domain" { $"domain:($value)" } else { $"page.url:\"($value)\"" }
         let resp = (try {
-            http get --max-time 12sec $"https://urlscan.io/api/v1/search/?q=($query)&size=100"
+            let params = ({q: $query, size: 100} | url build-query)
+            http get --max-time 12sec $"https://urlscan.io/api/v1/search/?($params)"
         } catch {
             null
         })
@@ -352,6 +388,8 @@ def vt [ioc: string, --type: string] {
             "MALICIOUS"
         } else if ($malicious > 0) {
             "suspicious (urlscan verdict)"
+        } else if ($lookup.status == "unavailable" or $resp == null) {
+            "unknown (partial coverage)"
         } else {
             "no known reports"
         }
@@ -360,6 +398,7 @@ def vt [ioc: string, --type: string] {
             ioc: $value
             type: $kind
             verdict: $verdict
+            threatfox_status: $lookup.status
             threatfox: (if $tf != null { $tf.malware } else { "-" })
             threat_type: (if $tf != null { $tf.threat_type } else { "-" })
             urlscan_scans: ($results | length)
@@ -403,66 +442,119 @@ def abuse [ip: string] {
     }
 }
 
-# Download + cache the full ThreatFox export (no API key). Returns the JSON path.
-def threatfox-cache [--refresh, --ttl-hours: int = 6] {
-    let has_external_cmd = { |command: string|
-        (try {
-            let command_paths = (which --all $command | where type == "external" | get path)
-            (($command_paths | where { |candidate| ($candidate | str trim) != "" and ($candidate | path exists) } | length) > 0)
-        } catch {
-            false
-        })
+def abusech-key [] {
+    let key = ($env.ABUSECH_AUTH_KEY? | default "" | str trim)
+    if $key !~ '^[A-Za-z0-9_-]+$' {
+        error make {msg: "Set ABUSECH_AUTH_KEY to your Auth-Key from https://auth.abuse.ch/."}
     }
+    $key
+}
 
-    let cache_dir = ([$env.HOME ".nusecurity" "cache"] | path join)
-    mkdir $cache_dir
-    let json_path = ([$cache_dir "threatfox_full.json"] | path join)
-    let zip_path = ([$cache_dir "threatfox_full.zip"] | path join)
+# Normalize the Community API response to the existing export schema.
+def threatfox-rows [response: record] {
+    if $response.query_status? == "no_result" { return [] }
+    if ($response.query_status? != "ok" or ($response.data? | describe) !~ '^(list|table)') {
+        error make {msg: "Unexpected ThreatFox response. Check your Auth-Key and API quota."}
+    }
+    $response.data | each { |entry|
+        if (($entry.ioc? | default "") == "" or ($entry.ioc_type? | default "") == "") {
+            error make {msg: "Malformed ThreatFox IOC."}
+        }
+        $entry | merge {
+            ioc_value: $entry.ioc
+            first_seen_utc: $entry.first_seen?
+            last_seen_utc: $entry.last_seen?
+        }
+    }
+}
 
-    let is_fresh = (if ($json_path | path exists) {
-        let age = ((date now) - (ls $json_path | get 0.modified))
-        $age < ($ttl_hours * 1hr)
-    } else {
-        false
+def threatfox-recent [days: int] {
+    if $days < 1 or $days > 7 { error make {msg: "--days must be between 1 and 7."} }
+    let key = (abusech-key)
+    let response = (try {
+        http post --max-time 30sec --redirect-mode error --headers {Auth-Key: $key} --content-type application/json https://threatfox-api.abuse.ch/api/v1/ {query: get_iocs, days: $days}
+    } catch {
+        error make {msg: "ThreatFox request failed. Check ABUSECH_AUTH_KEY, API quota and network."}
     })
+    threatfox-rows $response
+}
 
-    if ($refresh or (not $is_fresh)) {
-        print $"(ansi cyan_bold)[otx](ansi reset) Refreshing ThreatFox full export \(cached ($ttl_hours)h\) ..."
-        try {
-            http get "https://threatfox.abuse.ch/export/json/full/" | save --force --raw $zip_path
-        } catch { |err|
-            error make { msg: $"ThreatFox full export download failed: ($err.msg)" }
-        }
+# Stream the single CSV member; never extract archive paths into the user directory.
+def threatfox-convert [archive: path, output: path] {
+    let convert = r#'
+import csv, io, json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    member, = [name for name in z.namelist() if name.lower().endswith(".csv")]
+    with io.TextIOWrapper(z.open(member), encoding="utf-8-sig", newline="") as source:
+        header = next(line for line in source if "ioc_value" in line and "ioc_id" in line)
+        fields = next(csv.reader([header.lstrip("# ")], skipinitialspace=True))
+        rows = csv.DictReader(source, fieldnames=fields, skipinitialspace=True, strict=True)
+        with open(sys.argv[2], "w", encoding="utf-8") as dest:
+            dest.write("{")
+            count = 0
+            for row in rows:
+                if row[fields[0]].startswith("#"):
+                    continue
+                if None in row or None in row.values() or not row["ioc_value"] or not row["ioc_type"]:
+                    raise ValueError("invalid ThreatFox row")
+                row = {k: None if v in ("None", "") else v for k, v in row.items()}
+                if "fk_malware" in row:
+                    row["malware"] = row.pop("fk_malware")
+                if row.get("confidence_level"):
+                    row["confidence_level"] = int(row["confidence_level"])
+                if count:
+                    dest.write(",")
+                dest.write(json.dumps(row.pop("ioc_id")) + ":")
+                json.dump([row], dest)
+                count += 1
+            if not count:
+                raise ValueError("empty ThreatFox export")
+            dest.write("}")
+'#
+    run-external (py-bin) "-I" "-c" $convert $archive $output
+}
 
-        let extracted = ([$cache_dir "full.json"] | path join)
-        if ($extracted | path exists) { rm -f $extracted }
-
-        if (do $has_external_cmd "unzip") {
-            ^unzip -o -q -d $cache_dir $zip_path
-        } else {
-            # Cross-platform fallback via Python's stdlib zipfile
-            run-external (py-bin) "-m" "zipfile" "-e" $zip_path $cache_dir
-        }
-
-        if (($extracted | path exists) == false) {
-            error make { msg: "ThreatFox export extracted but full.json not found." }
-        }
-        mv -f $extracted $json_path
-        rm -f $zip_path
+# Keep the previous JSON cache readable. Refresh into a private staging directory.
+def threatfox-cache [--refresh, --offline, --ttl-hours: int = 6] {
+    let cache_dir = ($env.HOME | path join ".nusecurity" "cache")
+    let json_path = ($cache_dir | path join "threatfox_full.json")
+    if ($json_path | path exists) {
+        let age = ((date now) - (ls $json_path | get 0.modified))
+        if $offline or (not $refresh and $age < ($ttl_hours * 1hr)) { return $json_path }
+    } else if $offline {
+        error make {msg: "No local ThreatFox cache. Run otx --refresh first."}
     }
-
+    let key = (abusech-key)
+    mkdir $cache_dir
+    let staging = (mktemp -d -p $cache_dir "threatfox.XXXXXXXX")
+    let archive = ($staging | path join "full.csv.zip")
+    let converted = ($staging | path join "full.json")
+    try {
+        # The export URL includes the key. Never propagate it in error text.
+        http get --raw --max-time 2min --redirect-mode error $"https://threatfox-api.abuse.ch/v2/files/exports/($key)/full.csv.zip" | save --raw $archive
+        threatfox-convert $archive $converted
+        mv -f $converted $json_path
+    } catch {
+        rm -rf $staging
+        error make {msg: "ThreatFox refresh failed. Check ABUSECH_AUTH_KEY, network and Python 3. Use --offline for an existing cache."}
+    }
+    rm -rf $staging
     $json_path
 }
 
-# Indicator/malware lookup against the ThreatFox export (no API key required).
+# Indicator/malware lookup against the ThreatFox export.
 # Default searches the full export (cached 6h); --recent uses the small live feed.
 def otx [
     ioc?: string       # IP/domain/URL/hash substring OR malware family name
     --recent           # Search only the recent rolling feed (faster, less coverage)
     --refresh          # Force refresh of the cached full export
+    --offline          # Use the local cache even if expired; no IP geolocation
     --cc: string       # Keep only IOCs in this country (e.g. TR); geolocates IPs + ccTLD domains
     --limit: int = 50  # Max rows returned
 ] {
+    if ($offline and ($recent or $refresh)) or ($recent and $refresh) {
+        error make {msg: "Choose only one of --recent, --refresh or --offline."}
+    }
     # `otx --refresh` with no IOC just refreshes the cached export and exits.
     if ($ioc == null or (($ioc | str trim) == "")) {
         if $refresh {
@@ -478,14 +570,9 @@ def otx [
     let norm_needle = ($raw_needle | str replace --all --regex '[ ._-]' '')
 
     let entries = if $recent {
-        let feed = (try {
-            http get "https://threatfox.abuse.ch/export/json/recent/"
-        } catch { |err|
-            error make { msg: $"ThreatFox feed request failed: ($err.msg)" }
-        })
-        $feed | values | flatten
+        threatfox-recent 3
     } else {
-        let path = (if $refresh { threatfox-cache --refresh } else { threatfox-cache })
+        let path = (threatfox-cache --refresh=$refresh --offline=$offline)
         open $path | values | flatten
     }
 
@@ -515,7 +602,7 @@ def otx [
         | uniq)
 
     let filtered = if ($cc != null and (($cc | str trim) != "")) {
-        geo-filter $matches ($cc) { |row| $row.ioc }
+        geo-filter $matches ($cc) { |row| $row.ioc } --offline=$offline
     } else {
         $matches
     }
@@ -523,7 +610,7 @@ def otx [
     let source = if $recent { "recent feed" } else { "full export" }
     if (($filtered | length) == 0) {
         let cc_note = if ($cc != null and (($cc | str trim) != "")) { $" in ($cc | str uppercase)" } else { "" }
-        print $"(ansi yellow_bold)[otx](ansi reset) No match in ThreatFox ($source)($cc_note) for: ($ioc)."
+        print -e $"(ansi yellow_bold)[otx](ansi reset) No match in ThreatFox ($source)($cc_note) for: ($ioc)."
     }
     if $limit > 0 { $filtered | first $limit } else { $filtered }
 }
@@ -578,6 +665,7 @@ def vt-av [target: string] {
 
     let attr = ($d.data?.attributes? | default {})
     let stats = ($attr.last_analysis_stats? | default {})
+    if $stats.malicious? == null { return { available: false } }
     let engines = ($attr.last_analysis_results? | default {})
     let detections = ($engines
         | items { |name, info| { engine: $name, result: ($info.result? | default "malicious") category: ($info.category? | default "") } }
@@ -655,11 +743,11 @@ def dnsbl-check [ip: string] {
     let rev = ($ip | split row "." | reverse | str join ".")
     mut listed = []
     for bl in $lists {
-        let ans = (try {
+        let dns_answers = (try {
             ^dig +short A $"($rev).($bl)" | complete | get stdout | lines | each { |l| $l | str trim } | where { |l| $l != "" }
         } catch { [] })
         # A genuine listing answers in 127.0.0.0/8; anything else = block/error, ignore
-        if (($ans | where { |a| $a | str starts-with "127." } | length) > 0) {
+        if ($dns_answers | any { |answer| $answer | str starts-with "127." }) {
             $listed = ($listed | append $bl)
         }
     }
@@ -791,7 +879,7 @@ def run-steps [steps: list<any>, show_progress: bool] {
 }
 
 # One-shot IOC report: everything we know about a URL/domain/IP/hash from
-# key-free sources, with a heuristic threat score and a live progress bar.
+# available sources, with a heuristic threat score and a live progress bar.
 # Prints sectioned tables; use --json for a structured record.
 def iocall [
     ioc: string        # URL, domain, IP, or file hash
@@ -825,7 +913,9 @@ def iocall [
     } else if ($kind == "ip") {
         let steps = [
             { label: "VirusTotal", key: "virustotal", run: { vt-av $raw } }
-            { label: "ThreatFox", key: "threatfox_hits", run: { otx $raw --limit $limit } }
+            { label: "ThreatFox", key: "threatfox_hits", run: {
+                otx $raw --limit 0 | where {|row| (ioc-host $row.ioc) == $raw } | first $limit
+            } }
             { label: "DShield", key: "dshield", run: { abuse $raw } }
             { label: "Geolocation", key: "geo", run: { ipinfo $raw } }
             { label: "BGP / ASN", key: "bgp", run: { chkbgp $raw } }
@@ -856,6 +946,7 @@ def iocall [
 
         $results = {
             virustotal: $av
+            threatfox_status: (if $data.threatfox_hits == null { "unavailable" } else if ($tf_hits | is-empty) { "no_match" } else { "matched" })
             threatfox_hits: $tf_hits
             dshield: $ds
             geo: ($data.geo | default {})
@@ -939,8 +1030,13 @@ def iocall [
         }
     }
 
+    let tf_status = ($results.threatfox_status? | default $results.reputation?.threatfox_status? | default "unavailable")
+    let missing_tf = ($tf_status == "unavailable" or ($kind == "url" and ($results.host_reputation?.threatfox_status? | default "unavailable") == "unavailable"))
+    let missing_vt = (not ($results.virustotal?.available? | default false))
+    if $missing_tf { $reasons = ($reasons | append "ThreatFox coverage unavailable") }
+    if $missing_vt { $reasons = ($reasons | append "VirusTotal coverage unavailable") }
     let final_score = ([$score 100] | math min)
-    let level = (threat-level $final_score)
+    let level = if $final_score <= 10 and ($missing_tf or $missing_vt) { "UNKNOWN" } else { threat-level $final_score }
     let summary = {
         ioc: $raw
         type: $kind
@@ -955,7 +1051,7 @@ def iocall [
         return $out
     }
 
-    let level_color = (if $final_score <= 30 { "green_bold" } else if $final_score <= 50 { "yellow_bold" } else { "red_bold" })
+    let level_color = (if $level == "UNKNOWN" { "yellow_bold" } else if $final_score <= 30 { "green_bold" } else if $final_score <= 50 { "yellow_bold" } else { "red_bold" })
     print $"(ansi cyan_bold)IOC:(ansi reset) ($raw)   (ansi cyan_bold)type:(ansi reset) ($kind)"
     $out | reject summary | items { |section, value|
         print $"\n(ansi green_bold)== ($section) ==(ansi reset)"
@@ -1090,7 +1186,64 @@ def vrb [--cc: string] {
     }
 }
 
-# Fetch data from URLHAUS
+# Stream the CSV. Validate a new download to EOF before promoting it to the cache.
+def urlhaus-urls [path: path, source_type: string, limit: int, raw: bool, --validate] {
+    let parse_csv = r#'
+import csv, sys
+path, view, limit, raw, validate = sys.argv[1:]
+limit = int(limit)
+seen = set()
+rows = emitted = 0
+with open(path, encoding="utf-8-sig", newline="") as stream:
+    for row in csv.reader(stream, skipinitialspace=True, strict=True):
+        if not row or row[0].startswith("#"):
+            continue
+        if len(row) < 4 or not row[2].startswith(("http://", "https://")) or not row[3]:
+            raise ValueError("invalid URLhaus row")
+        rows += 1
+        if limit and emitted >= limit:
+            continue
+        if view == "online" and row[3] != "online":
+            continue
+        url = row[2]
+        if limit and raw == "false":
+            if url in seen:
+                continue
+            seen.add(url)
+        sys.stdout.buffer.write(url.encode("utf-8") + b"\n")
+        emitted += 1
+        if limit and emitted >= limit and validate == "false":
+            break
+if not rows:
+    raise ValueError("empty URLhaus export")
+'#
+    let result = (run-external (py-bin) "-I" "-c" $parse_csv $path $source_type ($limit | into string) ($raw | into string) ($validate | into string) | complete)
+    if $result.exit_code != 0 { error make {msg: "Unable to parse URLhaus CSV export."} }
+    $result.stdout | lines
+}
+
+# Fetch data from URLhaus. Both views are derived from the same export.
+def urlhaus-feed [source_type: string, limit: int, raw: bool] {
+    let cache_dir = ($env.HOME | path join ".nusecurity" "cache")
+    let path = ($cache_dir | path join "urlhaus_full.csv")
+    if ($path | path exists) and ((date now) - (ls $path | get 0.modified) < 1hr) {
+        return (urlhaus-urls $path $source_type $limit $raw)
+    }
+    let key = (abusech-key)
+    mkdir $cache_dir
+    let tmp = (mktemp -p $cache_dir "urlhaus.XXXXXXXX")
+    try {
+        http get --raw --max-time 2min --redirect-mode error $"https://urlhaus-api.abuse.ch/v2/files/exports/($key)/full.csv" | save --raw --force $tmp
+        let urls = (urlhaus-urls $tmp $source_type $limit $raw --validate)
+        mv -f $tmp $path
+        $urls
+    } catch {
+        rm -f $tmp
+        error make {msg: "URLhaus export failed. Check ABUSECH_AUTH_KEY, network and Python 3."}
+    }
+}
+
+# Fetch data from URLhaus
 def haus [
     datatype?: string = "online" # online | normal
     --limit: int = 0             # Limit output rows (0 = unlimited)
@@ -1100,7 +1253,7 @@ def haus [
     --host-ends-with: string     # Host suffix filter, e.g. .tr
     --https-only                 # Keep only https URLs
     --cc: string                 # Keep only entries in this country (geolocates hosts), e.g. TR
-    --raw                        # Return raw feed without cleanup/filtering
+    --raw                        # Return URL column without cleanup/filtering
 ] {
     let url_host = { |url_value: string|
         (try {
@@ -1119,25 +1272,15 @@ def haus [
         error make { msg: "Invalid datatype. Use: online | normal" }
     }
 
-    let source_url = if $source_type == "normal" {
-        "https://urlhaus.abuse.ch/downloads/text"
-    } else {
-        "https://urlhaus.abuse.ch/downloads/text_online"
-    }
-
-    let content = (http get $source_url)
+    if $limit < 0 { error make {msg: "--limit must be non-negative."} }
+    # Apply the cap early only when later filters cannot discard matching rows.
+    let filtered = ($host_only or $https_only or $contains != null or $host_contains != null or $host_ends_with != null or $cc != null)
+    let cap = if $raw or not $filtered { $limit } else { 0 }
+    let content = (urlhaus-feed $source_type $cap $raw)
     if $raw {
-        if $limit > 0 {
-            $content | lines | first $limit
-        } else {
-            $content | lines
-        }
+        if $limit > 0 { $content | first $limit } else { $content }
     } else {
-        mut urls = ($content
-            | lines
-            | each { |line| $line | str trim }
-            | where { |line| $line != "" and ($line | str starts-with "http") }
-            | uniq)
+        mut urls = ($content | uniq)
 
         if $https_only {
             $urls = ($urls | where { |u| $u | str starts-with "https://" })
@@ -1177,38 +1320,53 @@ def haus [
     }
 }
 
-# Fetch data from ThreatFox (optionally filter by country)
-def tfox [--dtype: string, --cc: string] {
-    let buffer = http get https://threatfox.abuse.ch/export/json/urls/recent/ | values
-    let has_cc = ($cc != null and (($cc | str trim) != ""))
-    mut data_array = []
-    if $dtype == "all" {
-        for data in ($buffer) {
-            $data_array ++= [{
-                "ioc": $data.ioc_value.0,
-                "threat_type": $data.threat_type.0,
-                "malware": $data.malware.0,
-                "malware_printable": $data.malware_printable.0,
-                "tags": $data.tags,
-                "reference": $data.reference
-            }]
-        }
-        if $has_cc {
-            geo-filter $data_array ($cc) { |row| $row.ioc }
-        } else {
-            $data_array
-        }
-    } else if $dtype == "url" {
-        for data in ($buffer) {
-            $data_array ++= [($data | get 0 | get ioc_value | to text)]
-        }
-        if $has_cc {
-            geo-filter $data_array ($cc) { |u| $u }
-        } else {
-            $data_array
-        }
+# Recent ThreatFox IOCs, newest first. URL mode preserves the string-list output.
+def tfox [
+    --dtype: string = "all" # all | url | domain | ip | hash
+    --days: int             # API window, 1–7 days (default 3)
+    --cc: string            # Country code, e.g. TR
+    --limit: int = 0        # Maximum number of results (0 = unlimited)
+    --offline               # Use the full local cache, regardless of age; no IP geolocation
+] {
+    let kind = ($dtype | str trim | str lowercase)
+    if $kind not-in [all url domain ip hash] {
+        error make {msg: "Use --dtype all, url, domain, ip or hash."}
+    }
+    if $limit < 0 { error make {msg: "--limit must be non-negative."} }
+    if $offline and $days != null { error make {msg: "--days requires the live API."} }
+    let feed = if $offline {
+        open (threatfox-cache --offline) | values | flatten
     } else {
-        "You must use: --dtype all/url"
+        threatfox-recent ($days | default 3)
+    }
+    let rows = ($feed
+        | where {|e| (
+            $kind == "all" or $e.ioc_type == $kind
+            or ($kind == "ip" and $e.ioc_type == "ip:port")
+            or ($kind == "hash" and ($e.ioc_type | str ends-with "_hash"))
+        ) }
+        | sort-by --reverse {|row| $row.first_seen_utc? | default "" })
+    let filtered = if ($cc != null and ($cc | str trim) != "") {
+        geo-filter $rows $cc {|r| $r.ioc_value } --offline=$offline
+    } else { $rows }
+    let selected = if $limit > 0 { $filtered | first $limit } else { $filtered }
+    if $kind == "url" { return ($selected | each {|e| $e.ioc_value }) }
+    $selected | each {|e|
+        let tags = ($e.tags? | default [])
+        {
+            ioc: $e.ioc_value
+            ioc_type: $e.ioc_type
+            threat_type: $e.threat_type?
+            malware: $e.malware?
+            malware_printable: $e.malware_printable?
+            confidence: $e.confidence_level?
+            first_seen: $e.first_seen_utc?
+            last_seen: $e.last_seen_utc?
+            tags: (if ($tags | describe) == "string" { $tags | split row "," | str trim } else { $tags })
+            reference: $e.reference?
+            cc: $e.cc?
+            geo_isp: $e.geo_isp?
+        }
     }
 }
 
@@ -1247,10 +1405,10 @@ def hlp [command?: string, --verbose (-v)] {
     let summaries = {
         chkbgp: "Fetch ASN/BGP details for an IP."
         ipinfo: "Geolocate/enrich an IP or host (ip-api)."
-        vt: "Aggregated key-free IOC reputation (ThreatFox+Cymru+urlscan)."
+        vt: "IOC reputation with optional ThreatFox coverage."
         iocall: "Full one-shot report for any IOC (url/domain/ip/hash)."
         abuse: "IP reputation via ISC SANS DShield (no key)."
-        otx: "IOC/family lookup in ThreatFox full export (no key)."
+        otx: "Search ThreatFox by IOC or family (ABUSECH_AUTH_KEY or --offline)."
         hs: "Start a quick HTTP file server."
         catt: "Show a file with syntax highlighting."
         ifc: "List network interfaces."
@@ -1263,8 +1421,8 @@ def hlp [command?: string, --verbose (-v)] {
         arem: "Remove a package via APT."
         netcon: "List IPv4 connections and listening ports."
         vrb: "Fetch latest 50 panel entries from Viriback."
-        haus: "Fetch and filter URLHaus feed entries."
-        tfox: "Fetch recent URL IoCs from ThreatFox."
+        haus: "Filter URLhaus URLs (ABUSECH_AUTH_KEY)."
+        tfox: "Recent ThreatFox IOCs (ABUSECH_AUTH_KEY or --offline)."
         hx: "Scan a target list with httpx."
         pdsc: "Install a ProjectDiscovery tool with Go."
         hlp: "Show commands and usage examples."
@@ -1280,7 +1438,7 @@ def hlp [command?: string, --verbose (-v)] {
         "proc-dump": "Dump a running process with ProcDump."
         "log-hunt": "Hunt suspicious auth/system log lines."
         "timeline-lite": "Build quick file timeline for a path."
-        upc: "Pull latest config from GitHub."
+        upc: "Syntax-check the upstream config and back up the current file before updating."
         clean: "Run APT and cache cleanup."
         arpt: "Parse and list ARP table entries."
         ff: "Search files by name system-wide."
@@ -1352,7 +1510,7 @@ def hlp [command?: string, --verbose (-v)] {
 
     let examples = {
         chkbgp: [
-            "chkbgp 8.8.8.8            # ASN / prefix / RIR details for an IP"
+            "chkbgp 8.8.8.8            # RIPEstat prefix and announcing ASNs"
         ]
         ipinfo: [
             "ipinfo 8.8.8.8           # geo + ISP/ASN + reverse DNS"
@@ -1380,6 +1538,7 @@ def hlp [command?: string, --verbose (-v)] {
             "otx 45.83.12.9           # by IP/domain/url substring"
             "otx cobaltstrike --cc TR # only Turkey-based C2s"
             "otx remcos --recent      # fast, recent feed only"
+            "otx remcos --offline     # local snapshot, possibly stale"
             "otx --refresh            # just refresh the cached full export"
         ]
         hs: [
@@ -1403,14 +1562,16 @@ def hlp [command?: string, --verbose (-v)] {
             "vrb --cc TR              # only Turkey-based C2 panels"
         ]
         haus: [
-            "haus normal --limit 20              # newest 20 malware URLs"
+            "haus normal --limit 20              # first 20 URLs in the export"
             "haus --host-only --contains in.net --limit 10   # unique hosts matching a string"
             "haus --host-ends-with .tr --host-only --limit 20 # only .tr hosts"
             "haus online --cc TR --host-only     # only IOCs geolocated to Turkey"
         ]
         tfox: [
             "tfox --dtype url         # recent IOC URLs only"
-            "tfox --dtype all         # full records (malware, tags, refs)"
+            "tfox --days 7 --limit 20 # newest records from the last week"
+            "tfox --dtype domain      # domain IOCs only"
+            "tfox --offline --limit 5 # full local snapshot, possibly stale"
             "tfox --dtype all --cc TR # only Turkey-based IOCs"
         ]
         hx: [
@@ -1468,7 +1629,7 @@ def hlp [command?: string, --verbose (-v)] {
             "timeline-lite /var/tmp                     # files by mtime"
             "timeline-lite /var/tmp --with-hash --limit 100   # add sha256"
         ]
-        upc: [ "upc                      # pull latest config.nu from GitHub" ]
+        upc: [ "upc                      # check syntax, back up and install GitHub main" ]
         clean: [ "clean                    # apt autoremove/autoclean + cache purge" ]
         arpt: [ "arpt                     # ARP/neighbor table (IP + MAC + iface)" ]
         ff: [
@@ -1499,6 +1660,7 @@ def hlp [command?: string, --verbose (-v)] {
         triage: [
             "triage --family remcos --limit 3          # recent reports for a family"
             "triage --family agenttesla --limit 5"
+            "triage --query 'family:remcos AND score:10' --no-c2 --no-config | select Created SHA256 ReportURL"
             "triage --query \"sha256:...\" --limit 1 | get 0.MalwareConfig   # pull config"
             "triage --query \"sha1:...\" --limit 3 --no-c2 --no-config"
         ]
@@ -2305,13 +2467,32 @@ def hdns [target_domain: string] {
     echo $target_domain | hednsextractor -silent -only-domains
 }
 
-# Get latest config.nu from repository
+# Reject incompatible upstream syntax before touching the active configuration.
 def upc [] {
+    let candidate = (http get --raw --max-time 30sec https://raw.githubusercontent.com/CYB3RMX/NuSecurity/refs/heads/main/configs/config.nu | into string)
+    let names = ($candidate | parse --regex '(?m)^def\s+([a-zA-Z0-9_-]+)\s*\[' | get capture0)
+    let required = [hlp iocall vt otx tfox haus upc triage]
+    if (not ($required | all {|name| $name in $names }) or not ($candidate | nu-check)) {
+        error make {msg: "Upstream config is incomplete or incompatible with this Nu version. Current config unchanged."}
+    }
+    let target = ($nu.config-path | path expand)
+    let exists = ($target | path exists)
+    if $exists and $candidate == (open --raw $target) { return "Already up to date." }
+    let dir = ($target | path dirname)
+    mkdir $dir
+    let staged = (mktemp -p $dir 'config.nu.XXXXXXXX')
     try {
-        http get https://raw.githubusercontent.com/CYB3RMX/NuSecurity/refs/heads/main/configs/config.nu | save -f $nu.config-path
-        print $"(ansi cyan_bold)[(ansi red_bold)+(ansi cyan_bold)](ansi reset) Config updated successfully! Restart Nu shell to apply changes."
-    } catch {
-        error make { msg: "Unable to fetch latest config from GitHub." }
+        $candidate | save --raw --force $staged
+        if $exists {
+            let backup = (mktemp -p $dir --suffix .backup 'config.nu.XXXXXXXX')
+            cp -f $target $backup
+            print $"Backup: ($backup)"
+        }
+        mv -f $staged $target
+        print "Config updated. Restart Nu to apply changes."
+    } catch {|err|
+        rm -f $staged
+        error make $err
     }
 }
 
@@ -2718,14 +2899,35 @@ def gf [target_url: string] {
     http get $target_url | lines | parse --regex 'href="([^"]+)"' | rename Files
 }
 
-# Triage IoC query
+# Retry transport failures once. Do not retry HTTP access/rate-limit errors.
+def triage-page [url: string] {
+    try {
+        http get --max-time 20sec $url | into string
+    } catch {|err|
+        if $err.debug !~ '(?i)chunk expected crlf|timedout|timed out' { error make $err }
+        if (which curl | where type == external | is-not-empty) {
+            let result = (^curl --disable --proto '=https' --silent --show-error --fail --max-time 20 --url $url | complete)
+            if $result.exit_code != 0 { error make {msg: $"Triage transfer failed: ($result.stderr | str trim)"} }
+            return $result.stdout
+        }
+        http get --max-time 20sec --headers {Connection: close, Accept-Encoding: identity} $url | into string
+    }
+}
+
+# Search the first page of public Triage reports and optionally read behavioral1.
 def triage [
     --family: string    # For ex: snakekeylogger
     --query: string     # For ex: domain, hash etc.
-    --limit: int = 10   # Max report count
+    --limit: int = 10   # Max report count (0 = entire first page)
     --no-c2             # Skip C2 candidate extraction
     --no-config         # Skip malware config extraction
 ] {
+    let family_name = ($family | default "" | str trim)
+    let search = ($query | default "" | str trim)
+    if (($family_name == "") == ($search == "")) {
+        error make {msg: "Provide exactly one non-empty --family or --query."}
+    }
+    if $limit < 0 { error make {msg: "--limit must be non-negative."} }
     let known_benign = [
         "bing.com"
         "bing.net"
@@ -2791,11 +2993,6 @@ def triage [
         } else {
             true
         }
-    }
-
-    let behavior_html = { |report_id: string|
-        let behavior_url = $"https://tria.ge/($report_id)/behavioral1"
-        (try { http get $behavior_url } catch { "" })
     }
 
     let first_capture = { |source: string, pattern: string|
@@ -3094,44 +3291,58 @@ def triage [
         }
     }
 
-    let base_url = if ($family != null) {
-        $"https://tria.ge/s/family:($family)"
-    } else if ($query != null) {
-        $"https://tria.ge/s?q=($query)"
-    } else {
-        error make { msg: "You must provide either --family or --query" }
+    let term = if $family_name != "" { $"family:($family_name)" } else { $search }
+    let params = ({q: $term} | url build-query)
+    let html = (triage-page $"https://tria.ge/reports?($params)")
+    # Keep all captures within a single report, including rows without scores.
+    let reports = ($html | parse --regex '(?s)data-sample-id="(?<id>[a-zA-Z0-9_-]+)"(?<body>.*?)</a>')
+    if ($reports | is-empty) {
+        if $html =~ '(?i)>\s*No reports found\s*<' { return [] }
+        error make {msg: "Unrecognized Triage search response. Check service access or page layout."}
     }
-
-    let html = http get $base_url
-    let names = $html | parse --regex '<div class="column-target"[^>]*>(.*?)</div>' | get capture0
-    let ids   = $html | parse --regex 'data-sample-id="(.*?)"' | get capture0
-    let scores = $html | parse --regex '<div class="score"[^>]*>(.*?)</div>' | get capture0
-
-    let rows = ($names | zip $ids | zip $scores | each { |row|
+    let selected = if $limit > 0 { $reports | first $limit } else { $reports }
+    let selected_rows = ($selected | each { |row|
+        let name = (do $first_capture $row.body '(?s)class="column-target"[^>]*>(.*?)</div>')
+        let score = (do $first_capture $row.body 'class="score"[^>]*>\s*(\d+)\s*</div>')
+        let created = (do $first_capture $row.body 'h-datetime="([^"]+)"')
+        let sha = (do $first_capture $row.body 'data-clipboard="([A-Fa-f0-9]{64})"')
         {
-            FileName: $row.0.0
-            ReportID: $row.0.1
-            Score: $row.1
+            FileName: (do $clean_html_text $name)
+            ReportID: $row.id
+            Score: (if $score != "" { $score })
+            Created: (if $created != "" { $created })
+            SHA256: (if $sha != "" { $sha })
+            ReportURL: $"https://tria.ge/($row.id)"
         }
     })
-
-    let selected_rows = if $limit > 0 { $rows | first $limit } else { $rows }
 
     if $no_c2 and $no_config {
         $selected_rows
     } else {
         $selected_rows | each { |row|
-            let current_behavior_html = (do $behavior_html $row.ReportID)
-            mut out = $row
-
-            if ($no_c2 == false) {
-                $out = ($out | merge { C2: (do $c2_candidates $current_behavior_html) })
+            let response = (try {
+                {page: (triage-page $"($row.ReportURL)/behavioral1")}
+            } catch {|err| {page: "", error: $err.msg} })
+            let page = $response.page
+            let available = ($page =~ 'id="(malware-config-container|signatures)"|data-task-id="behavioral1"')
+            let detail = if $available { $page } else { "" }
+            mut out = ($row | merge {DetailStatus: (if $available { "ok" } else { "unavailable" })})
+            if not $available {
+                $out = ($out | merge {DetailError: ($response.error? | default "Unrecognized behavioral report page")})
             }
-
-            if ($no_config == false) {
-                $out = ($out | merge { MalwareConfig: (do $malware_config $current_behavior_html) })
+            let config = if not $no_config { do $malware_config $detail }
+            if not $no_c2 {
+                let extracted = ($config.c2? | default [])
+                let candidates = if ($extracted | is-empty) {
+                    do $c2_candidates $detail
+                } else {
+                    $extracted | str join ", "
+                }
+                $out = ($out | merge { C2: $candidates })
             }
-
+            if not $no_config {
+                $out = ($out | merge { MalwareConfig: $config })
+            }
             $out
         }
     }
